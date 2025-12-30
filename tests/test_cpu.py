@@ -117,14 +117,14 @@ def test_branch():
     
     # PC=0: addi r1, r0, 5
     # PC=1: addi r2, r0, 5
-    # PC=2: beq r1, r2, 3  (target = 2 + 3 = 5, skips PC=3,4)
+    # PC=2: beq r1, r2, 2  (target = (2+1) + 2 = 5, skips PC=3,4)
     # PC=3: addi r3, r0, 1  (skipped)
     # PC=4: addi r4, r0, 2  (skipped)
     # PC=5: addi r5, r0, 3  (executed)
     code = """
     addi r1, r0, 5
     addi r2, r0, 5
-    beq r1, r2, 3
+    beq r1, r2, 2
     addi r3, r0, 1
     addi r4, r0, 2
     addi r5, r0, 3

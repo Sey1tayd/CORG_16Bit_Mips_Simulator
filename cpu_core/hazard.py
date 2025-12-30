@@ -34,19 +34,31 @@ class ForwardingUnit:
 
 
 class HazardDetectionUnit:
-    """Detects load-use hazards"""
+    """Detects load-use hazards in 4-stage pipeline"""
     
     @staticmethod
-    def detect(id_ex_memread, id_ex_rt, if_id_rs, if_id_rt):
+    def detect(id_ex_memread, id_ex_dest, next_rs, next_rt):
         """
-        Detect load-use hazard
-        Returns: (pc_write, if_id_write, id_ex_flush)
+        Detect load-use hazard in 4-stage pipeline
+        Check if instruction being fetched needs result from LW in EX stage
+        
+        Args:
+            id_ex_memread: 1 if LW instruction is in EX stage
+            id_ex_dest: destination register of instruction in EX stage
+            next_rs: source register rs of instruction being fetched
+            next_rt: source register rt of instruction being fetched
+        
+        Returns: (pc_write, id_write, id_ex_flush)
+            pc_write: allow PC update (False = stall PC)
+            id_write: allow ID/EX write (False = keep current instruction in ID)
+            id_ex_flush: insert bubble into ID/EX (True = flush)
         """
         stall = False
         
+        # Load-use hazard: LW in EX, next instruction needs the result
         if id_ex_memread:
-            if id_ex_rt == if_id_rs or id_ex_rt == if_id_rt:
-                if id_ex_rt != 0:  # Don't stall for r0
+            if id_ex_dest == next_rs or id_ex_dest == next_rt:
+                if id_ex_dest != 0:  # Don't stall for r0
                     stall = True
         
         return not stall, not stall, stall

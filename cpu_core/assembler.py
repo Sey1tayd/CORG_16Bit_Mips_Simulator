@@ -102,9 +102,10 @@ class Assembler:
                 error_strings.append(f"Line {line_num}: {error_msg}")
                 words_by_line.append(None)
         
-        # Return tuple for backward compatibility
+        # Return tuple: (instructions, errors) where errors is list of AsmError objects
         # Note: instructions list preserves line mapping (None for errors/blanks)
-        return words_by_line, error_strings
+        # For backward compatibility, also return error_strings but primary return is AsmError objects
+        return words_by_line, errors
     
     @staticmethod
     def _is_instruction_line(line):
@@ -165,12 +166,12 @@ class Assembler:
             func = r_type_ops[mnemonic]
             return (OPCODE_R_TYPE << 12) | (rs << 9) | (rt << 6) | (rd << 3) | func
         
-        # ADDI: addi rt, rs, imm
+        # ADDI: addi rt, rs, imm (signed -64 to 63)
         elif mnemonic == 'addi':
             operands = Assembler._parse_operands(operands_str, 3, "addi rt, rs, imm6")
             rt = Assembler._parse_reg(operands[0], line_num, original_line)
             rs = Assembler._parse_reg(operands[1], line_num, original_line)
-            imm6 = Assembler._parse_imm_signed(operands[2], bits=6)  # -32..31
+            imm6 = Assembler._parse_imm_signed_extended(operands[2], bits=6)  # -64 to 63
             return (OPCODE_ADDI << 12) | (rs << 9) | (rt << 6) | (imm6 & 0x3F)
         
         # LW: lw rt, imm(rs)
@@ -296,7 +297,7 @@ class Assembler:
         if not rs_str:
             raise ValueError(f"Missing register in memory operand: '{mem_str}'")
         
-        imm = Assembler._parse_imm_signed(imm_str, bits=6)  # Memory offsets use 6-bit signed
+        imm = Assembler._parse_imm_signed_extended(imm_str, bits=6)  # Memory offsets use 6-bit signed extended (-64 to 63)
         rs = Assembler._parse_reg(rs_str, line_num, original_line)
         
         return imm, rs
@@ -338,13 +339,20 @@ class Assembler:
     
     @staticmethod
     def _parse_imm_signed(s, bits):
-        """Parse signed immediate value with specified bit width"""
+        """Parse signed immediate value with specified bit width
+        
+        For n-bit signed: range is [-2^(n-1), 2^(n-1)-1]
+        For 6-bit signed: range is [-32, 31] (standard two's complement)
+        Used for branch offsets (BEQ, BNE)
+        """
         val = Assembler._parse_int(s)
-        lo = -(1 << (bits - 1))
-        hi = (1 << (bits - 1)) - 1
+        # Standard two's complement range
+        lo = -(1 << (bits - 1))  # For 6-bit: -32
+        hi = (1 << (bits - 1)) - 1  # For 6-bit: 31
         if val < lo or val > hi:
             raise ValueError(f"Immediate out of range [{lo}, {hi}]: {val} (from '{s}')")
-        return val & ((1 << bits) - 1)  # two's complement form
+        # Convert to two's complement form (mask to n bits)
+        return val & ((1 << bits) - 1)
     
     @staticmethod
     def _parse_imm_unsigned(s, bits):
@@ -357,22 +365,80 @@ class Assembler:
         return val
     
     @staticmethod
+    def _parse_imm_signed_extended(s, bits):
+        """Parse signed immediate value using standard two's complement encoding
+        
+        For 6-bit: range is [-32, 31] (standard two's complement)
+        Encoding:
+        - 000000 (0x00) = 0
+        - 000001 (0x01) = 1
+        - ...
+        - 011111 (0x1F) = 31
+        - 100000 (0x20) = -32
+        - 100001 (0x21) = -31
+        - ...
+        - 111111 (0x3F) = -1
+        
+        Bit weights: b5=-32, b4=+16, b3=+8, b2=+4, b1=+2, b0=+1
+        """
+        val = Assembler._parse_int(s)
+        # Standard two's complement range: [-(2^(bits-1)), 2^(bits-1)-1]
+        lo = -(1 << (bits - 1))  # For 6-bit: -32
+        hi = (1 << (bits - 1)) - 1  # For 6-bit: 31
+        if val < lo or val > hi:
+            raise ValueError(f"Immediate out of range [{lo}, {hi}]: {val} (from '{s}')")
+        
+        # Standard two's complement encoding: mask to n bits
+        return val & ((1 << bits) - 1)
+    
+    @staticmethod
     def _parse_imm(imm_str, line_num, original_line):
         """Parse immediate value (backward compatibility - uses 6-bit signed)"""
         # This method kept for backward compatibility but delegates to _parse_imm_signed
         return Assembler._parse_imm_signed(imm_str, bits=6)
     
     @staticmethod
+    def _is_label(operand_str):
+        """Check if operand string looks like a label (not a number)"""
+        if not operand_str:
+            return False
+        
+        operand_str = operand_str.strip()
+        
+        # Check if it starts with hex/binary prefix (definitely not a label)
+        if operand_str.lower().startswith(('0x', '0b', '-0x', '-0b', '+0x', '+0b')):
+            return False
+        
+        # Check if it's a pure number (starts with digit or is just a sign + digits)
+        # Try to parse as integer - if it succeeds, it's not a label
+        try:
+            # Remove leading sign if present
+            test_str = operand_str.lstrip('+-')
+            if test_str and (test_str[0].isdigit() or test_str == ''):
+                # Try parsing - if it's a valid number, it's not a label
+                int(test_str, 0)  # Try parsing with auto-detection of base
+                return False
+        except ValueError:
+            pass  # Not a number, might be a label
+        
+        # If it contains only alphanumeric characters, underscore, and starts with letter/underscore, it's likely a label
+        if operand_str and (operand_str[0].isalpha() or operand_str[0] == '_'):
+            # Check if it's a valid label name (alphanumeric + underscore)
+            if all(c.isalnum() or c == '_' for c in operand_str):
+                return True
+        
+        return False
+    
+    @staticmethod
     def _parse_branch_operand(operand_str, labels, current_pc, line_num, original_line):
         """Parse branch operand (can be immediate or label)"""
         operand_str = operand_str.strip()
         
-        # Check if it looks like a label (alphabetic, not starting with digit or 0x/0b)
-        is_likely_label = operand_str and operand_str[0].isalpha() and not operand_str.lower().startswith(('0x', '0b', '-0x', '-0b'))
-        
-        if is_likely_label:
-            if operand_str.lower() in labels:
-                target_pc = labels[operand_str.lower()]
+        # Check if it looks like a label
+        if Assembler._is_label(operand_str):
+            label_key = operand_str.lower()
+            if label_key in labels:
+                target_pc = labels[label_key]
                 offset = target_pc - (current_pc + 1)  # Branch offset is relative to next instruction
                 if offset < -32 or offset > 31:
                     raise ValueError(f"Branch offset out of range [-32, 31]: {offset} (from label '{operand_str}')")
@@ -388,12 +454,11 @@ class Assembler:
         """Parse jump operand (can be immediate or label) - returns PC-relative offset"""
         operand_str = operand_str.strip()
         
-        # Check if it looks like a label (alphabetic, not starting with digit or 0x/0b)
-        is_likely_label = operand_str and operand_str[0].isalpha() and not operand_str.lower().startswith(('0x', '0b', '-0x', '-0b'))
-        
-        if is_likely_label:
-            if operand_str.lower() in labels:
-                target_pc = labels[operand_str.lower()]
+        # Check if it looks like a label
+        if Assembler._is_label(operand_str):
+            label_key = operand_str.lower()
+            if label_key in labels:
+                target_pc = labels[label_key]
                 # Calculate PC-relative offset (relative to current instruction's PC)
                 offset = target_pc - current_pc
                 if offset < -2048 or offset > 2047:

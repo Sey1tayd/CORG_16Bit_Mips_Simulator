@@ -53,9 +53,20 @@ def get_control_signals(opcode):
     return CONTROL_SIGNALS.get(opcode, 0)
 
 def sign_extend_6(imm6):
-    """Sign extend 6-bit immediate to 16-bit"""
+    """Sign extend 6-bit immediate to 16-bit using standard two's complement
+    
+    For ADDI, LW, SW, BEQ, BNE: uses standard 6-bit two's complement range [-32, 31]
+    Encoding:
+    - 0x00-0x1F (000000-011111): positive values 0-31
+    - 0x20-0x3F (100000-111111): negative values -32 to -1
+    
+    Standard sign extension: if bit 5 (MSB) is set, sign extend with 1s
+    """
+    # Standard two's complement sign extension
+    # If bit 5 (0x20) is set, it's negative, so sign extend with 1s
     if imm6 & 0x20:  # bit 5 is sign bit
-        return imm6 | 0xFFC0
+        return imm6 | 0xFFC0  # Sign extend to 16-bit (fill upper bits with 1s)
+    # Otherwise, it's positive (0-31), use as-is
     return imm6 & 0x003F
 
 def sign_extend_16(value):

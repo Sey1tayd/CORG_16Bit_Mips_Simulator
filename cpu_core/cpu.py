@@ -1,16 +1,17 @@
 """
-Main CPU class - 5-stage pipelined processor
+Main CPU class - 4-stage pipelined processor (ID, EX, MEM, WB)
+Instruction fetch is merged with decode stage
 """
 
 from .isa import *
 from .alu import ALU
 from .hazard import ForwardingUnit, HazardDetectionUnit
 from .disassembler import Disassembler
-from .pipeline_regs import IF_ID, ID_EX, EX_MEM, MEM_WB
+from .pipeline_regs import ID_EX, EX_MEM, MEM_WB
 
 
 class CPU:
-    """5-stage pipelined 16-bit CPU"""
+    """4-stage pipelined 16-bit CPU (ID, EX, MEM, WB)"""
     
     def __init__(self):
         # Program counter
@@ -22,9 +23,9 @@ class CPU:
         # Memory
         self.instr_mem = [0] * 256  # 256 instructions
         self.data_mem = [0] * 256   # 256 words of data memory
+        self.program_size = 0  # number of loaded instructions (<= 256)
         
-        # Pipeline registers
-        self.if_id = IF_ID()
+        # Pipeline registers (no IF_ID, fetch merged with decode)
         self.id_ex = ID_EX()
         self.ex_mem = EX_MEM()
         self.mem_wb = MEM_WB()
@@ -34,22 +35,22 @@ class CPU:
         
         # Execution state
         self.running = False
+        self.halted = False  # Flag to track if HALT instruction has been encountered
         self.breakpoints = set()
         
         # Hazard signals (for display)
         self.hazard_info = {
             'stall': False,
-            'flush_ifid': False,
             'flush_idex': False,
             'forward_a': "00",
             'forward_b': "00",
             'store_fwd': False,
-            'pc_src': False
+            'pc_src': False,
+            'pc_src_next': False  # pc_src for next cycle (from EX stage)
         }
         
         # Stage info for display
         self.stage_info = {
-            'if': {},
             'id': {},
             'ex': {},
             'mem': {},
@@ -62,100 +63,186 @@ class CPU:
         self.regs = [0] * 8
         self.data_mem = [0] * 256
         self.instr_mem = [0] * 256  # Clear instruction memory
-        self.if_id.reset()
+        self.program_size = 0
         self.id_ex.reset()
         self.ex_mem.reset()
         self.mem_wb.reset()
         self.cycle = 0
         self.running = False
+        self.halted = False
         self.hazard_info = {
             'stall': False,
-            'flush_ifid': False,
             'flush_idex': False,
             'forward_a': "00",
             'forward_b': "00",
             'store_fwd': False,
-            'pc_src': False
+            'pc_src': False,
+            'pc_src_next': False  # pc_src for next cycle (from EX stage)
         }
     
     def load_program(self, instructions):
         """Load program into instruction memory"""
         # Filter out None values (blank lines, errors) - assembler preserves line mapping
         valid_instructions = [instr for instr in instructions if instr is not None]
-        for i, instr in enumerate(valid_instructions):
-            if i < 256:
-                self.instr_mem[i] = instr & 0xFFFF
+        self.instr_mem = [0] * 256
+        self.program_size = min(len(valid_instructions), 256)
+        for i in range(self.program_size):
+            self.instr_mem[i] = valid_instructions[i] & 0xFFFF
     
     def step(self):
         """Execute one clock cycle"""
-        # Check for HALT instruction in IF stage
-        if self.pc < 256:
-            instr = self.instr_mem[self.pc]
-            opcode = (instr >> 12) & 0xF
-            if opcode == OPCODE_HALT:
-                self.running = False
-                return  # Stop execution
+        # Check if HALT is in any pipeline stage - if so, stop fetching
+        # Check pipeline registers for HALT instruction
+        if not self.halted:
+            # Check ID/EX, EX/MEM, MEM/WB pipeline registers
+            for pipeline_reg in [self.id_ex, self.ex_mem, self.mem_wb]:
+                instr = pipeline_reg.instr
+                if instr != 0:
+                    opcode = (instr >> 12) & 0xF
+                    if opcode == OPCODE_HALT:
+                        self.halted = True
+                        self.running = False
+                        break
         
-        # Execute stages in reverse order (WB -> IF) to simulate parallel execution
+        # Execute stages in reverse order (WB -> ID) to simulate parallel execution
         self._wb_stage()
         self._mem_stage()
         self._ex_stage()
-        self._id_stage()
-        self._if_stage()
+        self._id_stage()  # ID stage now includes fetch
+        
+        # After stages execute, check if HALT was just fetched in ID stage
+        if not self.halted and self.stage_info.get('id', {}).get('instr', 0) != 0:
+            instr = self.stage_info['id']['instr']
+            opcode = (instr >> 12) & 0xF
+            if opcode == OPCODE_HALT:
+                self.halted = True
+                self.running = False
         
         # Update cycle counter
         self.cycle += 1
         
+        # Move pc_src_next to pc_src for next cycle
+        self.hazard_info['pc_src'] = self.hazard_info['pc_src_next']
+        self.hazard_info['pc_src_next'] = False
+        
         # Keep r0 as 0
         self.regs[0] = 0
     
-    def _if_stage(self):
-        """IF: Instruction Fetch"""
-        # Check hazard detection
-        if_id_rs = (self.if_id.instr >> 9) & 0x7
-        if_id_rt = (self.if_id.instr >> 6) & 0x7
+    def _id_stage(self):
+        """ID: Instruction Fetch and Decode (combined stage)"""
+        # If HALT has been encountered, don't fetch new instructions
+        # Insert NOPs to allow pipeline to drain
+        if self.halted:
+            self.id_ex.write(
+                0,  # PC
+                0,  # Instruction (NOP)
+                0,  # read_data1
+                0,  # read_data2
+                0,  # imm
+                0,  # rs
+                0,  # rt
+                0,  # dest_reg
+                0,  # ctrl (all zeros = NOP)
+                0   # alu_ctrl
+            )
+            self.hazard_info['stall'] = False
+            self.hazard_info['flush_idex'] = False
+            self.stage_info['id'] = {
+                'pc': 0,
+                'instr': 0,
+                'instr_hex': '0000',
+                'opcode': 0,
+                'rs': 0,
+                'rt': 0,
+                'rd': 0,
+                'func': 0,
+                'imm6': 0,
+                'ctrl': '00000000',
+                'read_data1': 0,
+                'read_data2': 0,
+                'asm': 'nop (halted)'
+            }
+            return
+        
+        # Check for load-use hazard
+        # We need to check if next instruction (to be fetched) uses result from current LW in EX
+        # Peek at next instruction to check its source registers
+        next_pc = self.pc
+        next_instr = self.instr_mem[next_pc] if 0 <= next_pc < 256 else 0
+        next_rs = (next_instr >> 9) & 0x7
+        next_rt = (next_instr >> 6) & 0x7
+        
         id_ex_memread = (self.id_ex.ctrl >> CTRL_MEMREAD) & 1
         
-        pc_write, if_id_write, id_ex_flush = HazardDetectionUnit.detect(
-            id_ex_memread, self.id_ex.rt, if_id_rs, if_id_rt
+        # Detect hazard: stall if next instruction needs result from current LW
+        pc_write, id_write, id_ex_flush = HazardDetectionUnit.detect(
+            id_ex_memread, self.id_ex.dest_reg, next_rs, next_rt
         )
         
-        # Fetch instruction
-        instr = self.instr_mem[self.pc] if 0 <= self.pc < 256 else 0
-        pc_plus_1 = self.pc + 1
+        # Check for control hazard (branch/jump taken in EX stage this cycle)
+        pc_src_this_cycle = self.hazard_info.get('pc_src_next', False)
         
-        # Update IF/ID register if not stalled
-        if if_id_write:
-            # Check for flush (branch/jump taken)
-            if self.hazard_info['pc_src']:
-                self.if_id.write(pc_plus_1, 0)  # NOP
-                self.hazard_info['flush_ifid'] = True
+        # If stall or flush, insert bubble into ID/EX
+        if not id_write or pc_src_this_cycle:
+            self.id_ex.write(
+                0,  # PC
+                0,  # Instruction (NOP)
+                0,  # read_data1
+                0,  # read_data2
+                0,  # imm
+                0,  # rs
+                0,  # rt
+                0,  # dest_reg
+                0,  # ctrl (all zeros = NOP)
+                0   # alu_ctrl
+            )
+            
+            # Update hazard flags
+            self.hazard_info['stall'] = not pc_write
+            self.hazard_info['flush_idex'] = id_ex_flush or pc_src_this_cycle
+            
+            # Stage info for bubble
+            self.stage_info['id'] = {
+                'pc': 0,
+                'instr': 0,
+                'instr_hex': '0000',
+                'opcode': 0,
+                'rs': 0,
+                'rt': 0,
+                'rd': 0,
+                'func': 0,
+                'imm6': 0,
+                'ctrl': '00000000',
+                'read_data1': 0,
+                'read_data2': 0,
+                'asm': 'nop (bubble)'
+            }
+            
+            # Update PC based on condition
+            if pc_src_this_cycle:
+                # PC was already updated by EX stage for branch/jump - don't modify
+                pass
+            elif not pc_write:
+                # Stall: don't update PC
+                pass
             else:
-                self.if_id.write(pc_plus_1, instr)
-                self.hazard_info['flush_ifid'] = False
+                # Normal increment even with bubble insertion
+                self.pc += 1
+            return
         
-        # Update PC if not stalled
-        if pc_write and not self.hazard_info['pc_src']:
-            self.pc = pc_plus_1
-        
-        self.hazard_info['stall'] = not pc_write
-        self.hazard_info['flush_idex'] = id_ex_flush
-        
-        # Stage info
-        self.stage_info['if'] = {
-            'pc': self.pc,
-            'instr': instr,
-            'instr_hex': f"{instr:04X}",
-            'pc_plus_1': pc_plus_1,
-            'asm': Disassembler.disassemble(instr) if instr != 0 else 'nop'
-        }
-    
-    def _id_stage(self):
-        """ID: Instruction Decode"""
-        instr = self.if_id.instr
+        # Normal fetch and decode path
+        # Fetch instruction from current PC
+        instr = next_instr
+        current_pc = self.pc
         
         # Decode instruction
         opcode = (instr >> 12) & 0xF
+        
+        # Check if this is a HALT instruction - if so, mark as halted
+        if opcode == OPCODE_HALT:
+            self.halted = True
+            self.running = False
+        
         rs = (instr >> 9) & 0x7
         rt = (instr >> 6) & 0x7
         rd = (instr >> 3) & 0x7
@@ -178,14 +265,21 @@ class CPU:
         read_data1 = self._read_register_with_bypass(rs)
         read_data2 = self._read_register_with_bypass(rt)
         
-        # Sign extend immediate (6-bit for most instructions, 12-bit for J/JAL)
+        # Immediate extension:
+        # - J/JAL: 12-bit signed (PC-relative)
+        # - BEQ/BNE: 6-bit signed (branch offset, -32 to +31)
+        # - ADDI/LW/SW: 6-bit signed extended (-32 to +31)
         if opcode == OPCODE_J or opcode == OPCODE_JAL:
             # Sign extend 12-bit immediate for PC-relative addressing
             if imm12 & 0x800:  # bit 11 is sign bit
                 imm_extended = imm12 | 0xF000  # Sign extend to 16-bit
             else:
                 imm_extended = imm12
+        elif opcode == OPCODE_BEQ or opcode == OPCODE_BNE:
+            # Branch offset: 6-bit signed (-32 to +31)
+            imm_extended = sign_extend_6(imm6)
         else:
+            # ADDI, LW, SW: 6-bit signed extended (-32 to +31)
             imm_extended = sign_extend_6(imm6)
         
         # Destination register
@@ -202,13 +296,9 @@ class CPU:
         else:
             dest_reg = rt
         
-        # Check for hazard flush
-        if self.hazard_info['flush_idex'] or self.hazard_info['pc_src']:
-            ctrl = 0  # Insert bubble
-        
         # Write to ID/EX
         self.id_ex.write(
-            self.if_id.pc_plus_1 - 1,  # PC of this instruction
+            current_pc,  # PC of this instruction
             instr,  # Instruction for display
             read_data1,
             read_data2,
@@ -220,8 +310,17 @@ class CPU:
             alu_ctrl
         )
         
+        # Update PC (if not branch/jump - EX stage handles those)
+        if not self.hazard_info.get('pc_src_next', False):
+            self.pc += 1
+        
+        # Update hazard flags
+        self.hazard_info['stall'] = False
+        self.hazard_info['flush_idex'] = False
+        
         # Stage info
         self.stage_info['id'] = {
+            'pc': current_pc,
             'instr': instr,
             'instr_hex': f"{instr:04X}",
             'opcode': opcode,
@@ -280,17 +379,26 @@ class CPU:
         # Execute ALU
         alu_result, zero = ALU.execute(alu_a, alu_b, self.id_ex.alu_ctrl)
         
-        # Branch target
-        branch_target = self.id_ex.pc + self.id_ex.imm
+        # Get instruction opcode
+        instr = self.id_ex.instr
+        opcode = (instr >> 12) & 0xF
+        
+        # Calculate branch and jump targets separately
+        # Branch: offset is relative to next instruction (PC + 1 + imm)
+        # Jump: offset is relative to current instruction (PC + imm)
+        if bench:
+            # Branch target: PC + 1 + imm (offset is relative to next instruction)
+            branch_target = self.id_ex.pc + 1 + self.id_ex.imm
+        else:
+            # Jump target: PC + imm (offset is relative to current instruction)
+            branch_target = self.id_ex.pc + self.id_ex.imm
         
         # JAL: ALU result = return address
         is_jal = jump and reg_write_ex
         if is_jal:
             alu_result = self.id_ex.pc + 1
         
-        # Check if this is BNE instruction (opcode in instruction)
-        instr = self.id_ex.instr
-        opcode = (instr >> 12) & 0xF
+        # Check if this is BNE instruction
         is_bne = (opcode == OPCODE_BNE)
         
         # PC control
@@ -300,16 +408,18 @@ class CPU:
         else:
             branch_taken = bench and zero
         pc_src = branch_taken or jump
-        self.hazard_info['pc_src'] = pc_src
+        # Store pc_src for next cycle (used by IF and ID stages to flush pipeline)
+        self.hazard_info['pc_src_next'] = pc_src
         
-        # Update PC for branch/jump
+        # Update PC for branch/jump (done in EX stage)
+        # PC update happens here in EX stage, so IF stage will fetch from new PC in next cycle
         if pc_src:
             # JR: use register value (ReadData1)
-            is_jr = jump and alu_src
+            is_jr = (opcode == OPCODE_JR)
             if is_jr:
                 self.pc = alu_a & 0xFFFF
             else:
-                # J/JAL/Branch: PC-relative (PC + imm)
+                # J/JAL/Branch: use calculated target
                 self.pc = branch_target & 0xFFFF
         
         # Store data forwarding
@@ -321,6 +431,7 @@ class CPU:
         
         # Write to EX/MEM
         self.ex_mem.write(
+            ex_pc,
             ex_instr,  # Instruction for display
             branch_target,
             zero,
@@ -336,6 +447,7 @@ class CPU:
             'instr': ex_instr,
             'instr_hex': f"{ex_instr:04X}",
             'asm': Disassembler.disassemble(ex_instr) if ex_instr != 0 else 'nop',
+            'ctrl': f"{ctrl:08b}",
             'alu_a': alu_a,
             'alu_b': alu_b,
             'alu_ctrl': self.id_ex.alu_ctrl,
@@ -365,10 +477,12 @@ class CPU:
             self.data_mem[addr] = self.ex_mem.read_data2 & 0xFFFF
         
         # Get instruction from EX/MEM pipeline register
+        mem_pc = self.ex_mem.pc
         mem_instr = self.ex_mem.instr  # Use instruction stored in EX/MEM register
         
         # Write to MEM/WB
         self.mem_wb.write(
+            mem_pc,
             mem_instr,  # Instruction for display
             mem_data,
             self.ex_mem.alu_result,
@@ -378,10 +492,11 @@ class CPU:
         
         # Stage info
         self.stage_info['mem'] = {
-            'pc': 0,  # PC not needed for display, instruction is stored
+            'pc': mem_pc,
             'instr': mem_instr,
             'instr_hex': f"{mem_instr:04X}",
             'asm': Disassembler.disassemble(mem_instr) if mem_instr != 0 else 'nop',
+            'ctrl': f"{ctrl:08b}",
             'addr': addr,
             'mem_read': mem_read,
             'mem_write': mem_write,
@@ -403,14 +518,16 @@ class CPU:
             self.regs[self.mem_wb.dest_reg] = write_data & 0xFFFF
         
         # Get instruction from MEM/WB pipeline register
+        wb_pc = self.mem_wb.pc
         wb_instr = self.mem_wb.instr  # Use instruction stored in MEM/WB register
         
         # Stage info
         self.stage_info['wb'] = {
-            'pc': 0,  # PC not needed for display, instruction is stored
+            'pc': wb_pc,
             'instr': wb_instr,
             'instr_hex': f"{wb_instr:04X}",
             'asm': Disassembler.disassemble(wb_instr) if wb_instr != 0 else 'nop',
+            'ctrl': f"{ctrl:08b}",
             'dest_reg': self.mem_wb.dest_reg,
             'write_data': write_data,
             'reg_write': reg_write
@@ -438,8 +555,8 @@ class CPU:
         return {
             'cycle': self.cycle,
             'pc': self.pc,
+            'program_size': self.program_size,
             'pipeline_regs': {
-                'if_id': self.if_id.to_dict(),
                 'id_ex': self.id_ex.to_dict(),
                 'ex_mem': self.ex_mem.to_dict(),
                 'mem_wb': self.mem_wb.to_dict()

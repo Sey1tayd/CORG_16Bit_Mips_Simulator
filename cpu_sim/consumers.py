@@ -29,6 +29,11 @@ class CPUConsumer(AsyncWebsocketConsumer):
         """Handle WebSocket disconnection"""
         if self.run_task:
             self.run_task.cancel()
+            try:
+                await self.run_task
+            except asyncio.CancelledError:
+                pass
+        self.running = False
     
     async def receive(self, text_data):
         """Handle incoming WebSocket message"""
@@ -39,7 +44,7 @@ class CPUConsumer(AsyncWebsocketConsumer):
             if cmd == 'reset':
                 await self.handle_reset()
             elif cmd == 'step':
-                await self.handle_step()
+                await self.handle_step(data)
             elif cmd == 'run':
                 await self.handle_run(data)
             elif cmd == 'pause':
@@ -64,18 +69,26 @@ class CPUConsumer(AsyncWebsocketConsumer):
         """Reset CPU"""
         if self.run_task:
             self.run_task.cancel()
-            self.running = False
+            try:
+                await self.run_task
+            except asyncio.CancelledError:
+                pass
+        self.running = False
         
         self.cpu.reset()
         await self.send_state()
     
-    async def handle_step(self):
+    async def handle_step(self, data=None):
         """Execute one cycle"""
         if self.running:
             return
         
-        self.cpu.step()
-        await self.send_state()
+        try:
+            # Note: from_pc parameter is ignored - step always executes from current PC
+            self.cpu.step()
+            await self.send_state()
+        except Exception as e:
+            await self.send_error(f"Step execution error: {str(e)}")
     
     async def handle_run(self, data):
         """Start continuous execution"""
@@ -84,6 +97,9 @@ class CPUConsumer(AsyncWebsocketConsumer):
         
         self.run_hz = data.get('hz', 10)
         self.running = True
+        # Reset CPU halted state and set running flag
+        self.cpu.halted = False
+        self.cpu.running = True
         
         # Start run loop
         self.run_task = asyncio.create_task(self.run_loop())
@@ -92,7 +108,12 @@ class CPUConsumer(AsyncWebsocketConsumer):
         """Pause execution"""
         if self.run_task:
             self.run_task.cancel()
+            try:
+                await self.run_task
+            except asyncio.CancelledError:
+                pass
         self.running = False
+        self.cpu.running = False
         await self.send_state()
     
     async def handle_compile(self, data):
@@ -106,20 +127,27 @@ class CPUConsumer(AsyncWebsocketConsumer):
         
         # Convert to machine code format - preserve line mapping
         machine_code = []
-        error_lines = {error.line for error in errors if hasattr(error, 'line')}
+        error_lines = set()
         
+        # Collect error line numbers from AsmError objects
+        for error in errors:
+            if hasattr(error, 'line'):
+                error_lines.add(error.line)
+        
+        pc_counter = 0
         for i, instr in enumerate(instructions):
             line_num = i + 1
             if instr is not None:
                 asm = Disassembler.disassemble(instr)
                 machine_code.append({
                     'line': line_num,
-                    'pc': len(machine_code),  # PC for loaded program
+                    'pc': pc_counter,  # PC for loaded program
                     'hex': f'{instr:04X}',
                     'binary': f'{instr:016b}',
                     'value': instr,
                     'asm': asm
                 })
+                pc_counter += 1
             else:
                 # Check if this is a blank line or an error
                 is_error = line_num in error_lines
@@ -136,11 +164,11 @@ class CPUConsumer(AsyncWebsocketConsumer):
         # Convert AsmError objects to dicts for JSON serialization
         error_dicts = []
         for error in errors:
-            if hasattr(error, 'line'):
+            if hasattr(error, 'line') and hasattr(error, 'message'):
                 error_dicts.append({
                     'line': error.line,
                     'message': error.message,
-                    'source': error.source
+                    'source': getattr(error, 'source', '')
                 })
             else:
                 # Backward compatibility for string errors
@@ -229,33 +257,71 @@ class CPUConsumer(AsyncWebsocketConsumer):
                 # Check breakpoint
                 if self.cpu.pc in self.cpu.breakpoints:
                     self.running = False
+                    self.cpu.running = False
+                    await self.send_state()
+                    break
+                
+                # Check if CPU has halted (HALT instruction encountered)
+                if self.cpu.halted:
+                    self.running = False
+                    self.cpu.running = False
                     await self.send_state()
                     break
                 
                 # Execute one cycle
-                self.cpu.step()
+                try:
+                    self.cpu.step()
+                except Exception as e:
+                    await self.send_error(f"CPU execution error: {str(e)}")
+                    self.running = False
+                    self.cpu.running = False
+                    break
+                
+                # Check again after step if CPU halted
+                if self.cpu.halted:
+                    self.running = False
+                    self.cpu.running = False
+                    await self.send_state()
+                    break
                 
                 # Send state update
-                await self.send_state()
+                try:
+                    await self.send_state()
+                except Exception as e:
+                    await self.send_error(f"Error sending state: {str(e)}")
+                    self.running = False
+                    break
                 
-                # Delay based on Hz
-                await asyncio.sleep(1.0 / self.run_hz)
+                # Delay based on Hz (ensure minimum 1ms delay)
+                delay = max(1.0 / self.run_hz, 0.001)
+                await asyncio.sleep(delay)
         
         except asyncio.CancelledError:
             pass
+        except Exception as e:
+            await self.send_error(f"Run loop error: {str(e)}")
+        finally:
+            self.running = False
     
     async def send_state(self):
         """Send CPU state to client"""
-        state = self.cpu.get_state()
-        
-        # Add instruction memory with disassembly
-        instr_mem = Disassembler.disassemble_program(self.cpu.instr_mem)
-        state['instr_mem'] = instr_mem
-        
-        await self.send(text_data=json.dumps({
-            'type': 'state',
-            **state
-        }))
+        try:
+            state = self.cpu.get_state()
+            
+            # Add instruction memory with disassembly
+            instr_mem = Disassembler.disassemble_program(self.cpu.instr_mem)
+            state['instr_mem'] = instr_mem
+            
+            await self.send(text_data=json.dumps({
+                'type': 'state',
+                **state
+            }))
+        except Exception as e:
+            # Log error but don't crash - try to send error message
+            try:
+                await self.send_error(f"Error getting CPU state: {str(e)}")
+            except:
+                pass
     
     async def send_error(self, message):
         """Send error message to client"""
