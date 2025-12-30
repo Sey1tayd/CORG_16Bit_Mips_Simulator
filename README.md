@@ -1,4 +1,6 @@
-# 16-bit CPU Simulator - 5-Stage Pipeline
+# CORG_16Bit_Mips_Simulator
+
+## 16-bit CPU Simulator - 5-Stage Pipeline
 
 A comprehensive web-based simulator for a 5-stage pipelined 16-bit CPU with hazard detection, data forwarding, and real-time visualization.
 
@@ -338,5 +340,6 @@ Built with:
 - Pure JavaScript (no frameworks)
 - CSS Grid Layout
 
-#   C O R G _ S i m u l a t o r  
+#   C O R G _ S i m u l a t o r 
+ 
  
